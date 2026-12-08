@@ -14,15 +14,43 @@ the control channel and MCP agents can do the same.
 - The **sequence transcript** is derived, never stored (`filmz_edit::transcript::sequence_words`):
   audio tracks are read top first; a word is heard through the first enabled clip whose range
   covers the word's midpoint (duplicates of the same dialogue on lower tracks read once); disabled,
-  reversed and frame-hold clips contribute nothing.
+  reversed and frame-hold clips contribute nothing. A clip of a subclip reads the transcript of the
+  subclip's media item; the clip's source range, which counts in that media's time, picks the
+  words, so words outside it don't show. Transcribing or importing a transcript for a subclip
+  stores it on its media item, so every subclip of that media shares it.
 - Speaker names come from the clip transcripts, so renaming "Speaker 1" in every transcript renames
   it across the sequence.
+- **Re-use across projects.** With Settings ▸ Media Analysis & Transcription ▸ Cache analysis
+  results for re-use set to **In the Media Cache** (the default), `transcript.generate` also keeps
+  what the recogniser returned in `<media cache>/Transcripts/`, one JSON file per result, and looks
+  there before transcribing. Importing the same file into another project on this computer (from
+  any folder) then brings its transcript in without running the recogniser; the result lists those
+  items in `cached`. An entry is reused only for the same file (its size and content fingerprint,
+  read from the file when transcribing, as relinking uses), the same item duration, the same model,
+  the same requested language (auto-detect is its own key) and the same speaker labelling and
+  speaker limit. The cache is used only when the file's identity matches the item's record. The
+  record is updated when the file is imported or linked, and when a file that changes while the
+  project is open is refreshed (Settings ▸ Media ▸ Automatically refresh growing files, or
+  `media.refreshChanged`). A file that changed while the project was closed is therefore not
+  cached until it is relinked (a refresh alone does not update the record, since it only notices
+  changes made while the project is open), and items from projects older than identity records
+  are not cached. Only a transcript of the file's own audio is stored: not one made when proxies
+  are on and the item has a proxy attached (the proxy's audio may differ from the original), nor
+  one of the offline slate's silence (the file was missing or unreadable when the project opened
+  it, even if it is back now), nor one read while the browser was still loading the file. A
+  recording that is silent is still stored. A damaged, unreadable, incomplete or oversized entry
+  is a miss; it is replaced when the new transcript may be stored and the write succeeds. A
+  transcript too large to read back is not written, and the project keeps it. The folder is part
+  of the media cache, so Media Cache ▸ Delete… and the automatic deletion policy remove its
+  entries. **In the project** keeps transcripts in the `.fcproj` only: nothing is read
+  from or written to the cache. Transcripts brought with `transcript.set` and later edits (renamed
+  speakers) are not cached; the cache holds the recogniser's results.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `transcript.generate` | Transcribe media items (`items`, else the Project selection, else the media of the sequence's audio clips). Params: `model` (default `whisper-base`), `language` (`auto` = detect), `diarize`, `maxSpeakers`. One undo step. |
+| `transcript.generate` | Transcribe media items (`items`, else the Project selection, else the media of the sequence's audio clips). Params: `model` (default `whisper-base`), `language` (`auto` = detect), `diarize`, `maxSpeakers`. One undo step. The result lists each item's word count, speakers, language and model (`items`), the items without audio (`skipped`) and the items whose transcript came from the media cache (`cached`). |
 | `transcript.set` | Store a transcript you bring (JSON: `language`, `speakers`, `words` with `text`/`start`/`end`/`speaker`); it is sorted and made well formed. |
 | `transcript.delete` | Remove transcripts. |
 | `transcript.inspect` | The sequence transcript: words (index, text, sequence times, speaker, clip), paragraphs, speakers, the word at the playhead. |
@@ -40,8 +68,12 @@ the control channel and MCP agents can do the same.
 Recognition goes through the `Transcriber` trait (`crates/speech`). The built-in recogniser is
 OpenAI's Whisper, run in pure Rust on [candle](https://github.com/huggingface/candle) on the CPU,
 with timestamp decoding, language detection and word times from cross-attention alignment (see the
-`filmz_speech::whisper` module docs). Speakers are labelled by clustering per-chunk MFCC
-statistics (`filmz_speech::diarize`); no model is involved.
+`filmz_speech::whisper` module docs). The alignment makes words contiguous (each word ends where
+the next starts) and places a start that follows a pause late, so the word bounds are then measured
+against the audio (`filmz_speech::vad`): a pause of 0.2 s or more inside a word's span ends
+the word and starts the next one after the pause, and silence at the edges is trimmed. That is
+what `transcript.removePauses` and the extract / lift cuts see. Speakers are labelled by
+clustering per-chunk MFCC statistics (`filmz_speech::diarize`); no model is involved.
 
 Both are **optional features**, off by default and never built for the web:
 
@@ -53,7 +85,15 @@ Both are **optional features**, off by default and never built for the web:
 Without `whisper`, and with no recogniser installed, `transcript.generate` and Transcribe Sequence
 are disabled, with "speech-to-text is not available in this build" as the reason (`describe`,
 `command_list {"enabled_only": true}` and the menus show it); with Automatically transcribe clips
-on, `file.import` reports the same reason as a `transcription: …` entry in its `errors`.
+on with the all-imported scope, `file.import` reports the same reason as a `transcription: …`
+entry in its `errors`.
+
+The default sequence-only scope waits until enabled audio is placed in a sequence (including
+Source Insert/Overwrite, timeline placement, paste and sequence expansion). It transcribes the
+underlying media once, preserving any existing transcript, and includes the new transcript in
+the placement's undo step. Undo/Redo and opening or recovering a project do not run recognition.
+If recognition fails, the clips stay placed and a warning appears in the Events panel and a toast.
+
 Without `speech-download`, `transcript.downloadModel` is disabled the same way. Transcripts can
 still be imported with `transcript.set` and edited with every other command. Hosts and tests can
 install any recogniser in `Session::transcriber`, which enables transcription in any build.
@@ -83,5 +123,11 @@ Apple-silicon laptop CPU).
 ## Limits
 
 - Transcription runs synchronously inside the command (no background job or progress bar yet).
-- Track items that refer to a subclip are looked up by the subclip's id, so a transcript made for
-  the parent media is not shown through subclip clips yet.
+- The transcript cache recognises a file by its size and a fingerprint of its first and last MiB
+  (the identity relinking uses), not a hash of every byte. A file rewritten in the middle without
+  changing its size, length or ends would reuse the old transcript; delete the media cache (or
+  choose In the project) to transcribe it again. A cached entry is at most 64 MiB.
+- Word bounds are only moved across pauses. A start that the alignment places late inside
+  continuous speech (no pause of 0.2 s between the two words) stays where it is, so the word
+  before it can hold the beginning of the next one: the audio level gives no boundary to move it
+  to. Words that the alignment places a whole sentence away are not moved back either.
