@@ -29,6 +29,21 @@ fn gpu_export_frame_renderer_factory() -> Option<Box<dyn filmz_export::FrameRend
         ) -> Option<filmz_render::Image> {
             self.0.render(project, seq, t, opts, sources)
         }
+
+        fn caps(&self) -> filmz_render::plan::DeviceCaps {
+            self.0.caps()
+        }
+
+        fn render_rgba8(
+            &mut self,
+            project: &filmz_project::Project,
+            seq: ItemId,
+            t: Tick,
+            opts: filmz_render::RenderOptions,
+            sources: &dyn filmz_render::SourceProvider,
+        ) -> Option<(usize, usize, Vec<u8>)> {
+            self.0.render_rgba8(project, seq, t, opts, sources)
+        }
     }
     filmz_gpu::ExportRenderer::new().map(|r| Box::new(R(r)) as Box<dyn filmz_export::FrameRenderer>)
 }
@@ -256,7 +271,7 @@ pub fn scrub(o: &Opts) -> Vec<Value> {
         for _ in 0..o.repeat {
             let bench = new_bench(&s, 0.0);
             let mut display = Display::new(o.gpu);
-            let r = bench.scrub(&s, seq, &mut display, 1.0, seeks, drags, 24, Duration::from_secs(8));
+            let r = bench.scrub(&s, seq, &mut display, 1.0, playback::ScrubPlan { seeks, drags, drag_frames: 24, timeout: Duration::from_secs(8) });
             let positions = (seeks + drags) as f64;
             let row = json!({
                 "scenario": scenario,
@@ -368,12 +383,14 @@ pub fn timeline(o: &Opts) -> Vec<Value> {
         let item = playback::import(&mut s, &path);
         let (_, clips) = big_sequence(&mut s, item, "Timeline 1000", 7);
         let (tx, rx) = std::sync::mpsc::channel();
-        let app = filmz_ui_egui::FilmzApp::new(s).with_control(rx);
         let mut b = egui_kittest::Harness::builder().with_size(egui::vec2(1920.0, 1080.0)).with_max_steps(100_000);
         if gpu {
             b = b.wgpu();
         }
-        let harness = b.build_eframe(move |_cc| app);
+        let harness = b.build_eframe(move |cc| {
+            filmz_ui_egui::framework::install_headless(&cc.egui_ctx);
+            filmz_ui_egui::FilmzApp::new(s, &cc.egui_ctx).with_control(rx)
+        });
         let mut ui = Ui { harness, tx };
         for _ in 0..8 {
             ui.frame();
@@ -393,18 +410,25 @@ pub fn timeline(o: &Opts) -> Vec<Value> {
             let mut vertices = 0usize;
             let mut shapes = 0usize;
             let scrolling = view.starts_with("zoomed");
+            let mut scroll = 0.0;
             for i in 0..frames {
                 // Pointer moving over the timeline (hover feedback), and a scroll step when zoomed.
                 let x = 300.0 + (i as f32 * 13.0) % 1500.0;
                 ui.harness.hover_at(egui::pos2(x, 820.0));
-                if scrolling {
-                    let tl = &mut ui.harness.state_mut().ui.timeline;
-                    tl.target_scroll += 0.2;
-                    tl.scroll = tl.target_scroll;
-                }
+                let reply = if scrolling {
+                    scroll += 0.2;
+                    let (request, reply) = filmz_ui_egui::control::ControlRequest::new("ui.set", json!({"timeline": {"scroll": scroll}}));
+                    ui.tx.send(request).expect("control");
+                    Some(reply)
+                } else {
+                    None
+                };
                 let t0 = Instant::now();
                 ui.frame();
                 let u = ms(t0.elapsed());
+                if let Some(reply) = reply {
+                    reply.try_recv().expect("scroll control reply");
+                }
                 let out = ui.harness.output();
                 shapes = out.shapes.len();
                 let t1 = Instant::now();
@@ -454,8 +478,7 @@ pub fn export(o: &Opts) -> Vec<Value> {
         return Vec::new();
     };
     let secs = if o.quick { 3.0 } else { 8.0 };
-    let dir = std::env::temp_dir().join(format!("filmz-bench-export-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("tmp dir");
+    let dir = tempfile::Builder::new().prefix("filmz-bench-export-").tempdir().expect("tmp dir");
     let mut rows = Vec::new();
     // Scenes: (id, format, label, extension, effects-heavy). `--only` matches the id exactly here,
     // so `--only h264` runs the plain scene and `--only h264_fx` only the layered one.
@@ -497,9 +520,10 @@ pub fn export(o: &Opts) -> Vec<Value> {
             })
             .expect("audio");
             frames = s.project.sequence(seq).map(|q| q.settings.frame_rate.frame_at(q.duration())).unwrap_or(0);
-            let out = dir.join(format!("out.{ext}"));
+            let out = dir.path().join(format!("out.{ext}"));
             filmz_export::reset_export_lock_wait();
             filmz_gpu::export_renderer::timing::reset();
+            let stages0 = filmz_export::stage_times();
             let (t0, c0) = (Instant::now(), cpu_now());
             // `--hw auto`: the hardware encoder too (NVENC H.264 on Windows); `--hw off`: ours
             let hardware = if o.hw == "off" { "off" } else { "auto" };
@@ -513,6 +537,14 @@ pub fn export(o: &Opts) -> Vec<Value> {
                 eprintln!("export {format}: {e}");
                 break;
             }
+            // where this export's wall time went (render overlaps encode + audio + mux; `wait` is the
+            // encoding side waiting for the render)
+            let stages: Vec<String> = filmz_export::stage_times()
+                .iter()
+                .zip(&stages0)
+                .map(|((s, after), (_, before))| format!("{} {:.0}", s.name(), after.saturating_sub(*before) as f64 / 1e6))
+                .collect();
+            eprintln!("  [stages for {id}, ms] {}", stages.join(", "));
             let lock_wait = filmz_export::export_lock_wait();
             let gpu_timings = filmz_gpu::export_renderer::timing::get();
             if gpu_timings.frames > 0 {
@@ -549,7 +581,6 @@ pub fn export(o: &Opts) -> Vec<Value> {
             "gpu_fallbacks": filmz_engine::export::gpu_render_stats().fallbacks.saturating_sub(gpu0.fallbacks),
         }));
     }
-    let _ = std::fs::remove_dir_all(&dir);
     rows
 }
 
@@ -567,9 +598,8 @@ pub fn project(o: &Opts) -> Vec<Value> {
     for k in 0..5 {
         clips += big_sequence(&mut s, item, &format!("Sequence {}", k + 1), 11 + k as u64).1;
     }
-    let dir = std::env::temp_dir().join(format!("filmz-bench-project-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("tmp dir");
-    let file = dir.join("big.fcproj");
+    let dir = tempfile::Builder::new().prefix("filmz-bench-project-").tempdir().expect("tmp dir");
+    let file = dir.path().join("big.fcproj");
     let n = o.repeat.max(3);
     let (mut save, mut open) = (Vec::new(), Vec::new());
     for _ in 0..n {
@@ -583,7 +613,6 @@ pub fn project(o: &Opts) -> Vec<Value> {
         assert_eq!(s2.project.items.len(), s.project.items.len());
     }
     let mbytes = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0) as f64 / 1e6;
-    let _ = std::fs::remove_dir_all(&dir);
     eprintln!("project: save {:.0} ms, open {:.0} ms ({clips} clips, {mbytes:.1} MB)", median(&save), median(&open));
     let row = |what: &str, v: &[f64]| json!({"what": what, "clips": clips, "mbytes": mbytes, "p50_ms": median(v), "min_ms": v.iter().cloned().fold(f64::MAX, f64::min), "runs_ms": v, "load": load_avg()});
     vec![row("save (file.saveAs)", &save), row("open (file.open)", &open)]

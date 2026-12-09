@@ -24,7 +24,8 @@ fn register_answers_the_hevc_question_in_the_background() {
     eprintln!("answered in the background after {:?}", t0.elapsed());
     let hdr = hevc_hdr_available();
     assert!(!hdr || hevc_available(), "Main 10 implies HEVC");
-    assert_eq!(filmz_export::hdr_available(filmz_export::Format::Hevc), hdr);
+    // The global registry includes AMF, while this test's warm-up assertions are specific to NVENC.
+    assert_eq!(filmz_export::hdr_available(filmz_export::Format::Hevc), hdr || filmz_platform::amf::hevc_hdr_available());
     // the answer is kept: asking and registering again change nothing
     let answer = hevc_available();
     filmz_platform::register();
