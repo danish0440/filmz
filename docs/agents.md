@@ -7,23 +7,114 @@ FilmZ from an agent. Part 2 covers developing FilmZ as an agent.
 
 ## 1. MCP server
 
-`filmz-cli mcp` serves MCP on stdio. It has two modes:
+`filmz-cli mcp` serves MCP on stdio. You don't run it yourself: your MCP client starts it as a
+command, so you register the command and its arguments with the client once. It has these modes:
 
 | Mode | Command | What it drives |
 |---|---|---|
-| Headless | `filmz-cli mcp --demo` or `--project p.fcproj` (neither = empty project) | an in-process engine session, no window |
-| Bridge | `filmz-cli mcp --bridge 127.0.0.1:9876` | the running desktop app started with `filmz --control 9876` |
+| Live | `filmz-cli mcp` | the open FilmZ window while agents are on in FilmZ; while they are on and FilmZ is closed, `--when-closed` opens it, works without a window or answers an error; while they are off, a session without a window |
+| Headless | `filmz-cli mcp --headless`, `--demo` or `--project p.fcproj` | an in-process engine session, no window |
+| Bridge (deprecated) | `filmz-cli mcp --bridge 127.0.0.1:9886` | the running desktop app started with `filmz --control 9886`; still works for now, prints a deprecation line |
 
-Headless mode also takes `--data-dir DIR` (user presets). Any other option is rejected (exit 2):
-there are no folder-confinement flags such as `--automation-read-root`, so the server can read
-and write wherever the user can.
+`--data-dir DIR` names the data folder (user presets; in live mode also where the app publishes its
+connection and keeps Settings). Any other option is rejected (exit 2): there are no folder-confinement
+flags such as `--automation-read-root` yet, so the server can read and write wherever the user can.
 
-**Claude Code.** The repository's `.mcp.json` registers both servers (`filmz` = bridge,
+### Setting up an MCP client
+
+**Get the CLI.** From the root of a FilmZ checkout:
+
+```sh
+cargo install --path apps/filmz-cli --locked    # installs filmz-cli into ~/.cargo/bin
+```
+
+or use a release build's `filmz-cli` (`cargo build --release -p filmz-cli` puts it in
+`target/release/`). Without a checkout, use the CLI an installed release ships: see
+[From an installed release](#from-an-installed-release) for where it is (on macOS it is the separate
+`filmz-cli-<version>-macos-<arch>.zip` release asset, not part of the `.app`). Register it by its
+**absolute path**: an MCP client does not always start commands with your shell's `PATH`.
+
+**The open window.** The client starts plain `filmz-cli mcp`; its configuration holds no port
+and no token.
+
+1. Turn on agents in FilmZ: Settings › AI Integrations › *Let AI agents use this window* (off by
+   default; Allow Agent Control stays on), then select **OK** to save it. The open app then serves
+   its agent link (below) at once, without a restart, and the page says the port agents can connect
+   on. With the suite's `AI-MCP` flag the AppZ's switch lets agents in instead
+   (below). A Nightly FilmZ can't take agents in its window; use `mcp --headless` with it. A
+   FilmZ started with `--control` (or with `FILMZ_CONTROL_PORT` set) serves only that channel
+   and publishes no connection file, so plain `mcp` can't find it: start FilmZ without
+   `--control` and with `FILMZ_CONTROL_PORT` unset, or use the bridge (below). Control Port picks the port;
+   0 is any free one, published for `mcp` to find.
+2. Register the command with your MCP client, for example:
+
+   ```json
+   { "mcpServers": { "filmz": { "command": "/abs/path/to/filmz-cli", "args": ["mcp"] } } }
+   ```
+
+3. Use FilmZ as usual. Each tool call finds the window by itself through
+   `agent-connection.json`, so FilmZ may start, quit or move to another port while the client
+   stays connected. What happens while FilmZ is closed: `--when-closed` (below). A session that
+   went headless (FilmZ closed and the closed-app choice set to work without a window, or agents
+   off) stays headless after the window opens: restart the MCP server in your client to reach the
+   window.
+
+`filmz --control 9886` with `mcp --bridge 127.0.0.1:9886` and the same `FILMZ_CONTROL_TOKEN`
+on both sides ([control-protocol.md](control-protocol.md#desktop-control-channel)) still works for
+now; it is deprecated.
+
+**Without a window.** The client starts `filmz-cli mcp --headless` (or `--demo`, or
+`--project /abs/path/p.fcproj`): an engine session of its own, no FilmZ window needed.
+
+```json
+{ "mcpServers": { "filmz-headless": { "command": "/abs/path/to/filmz-cli", "args": ["mcp", "--headless"] } } }
+```
+
+Headless `mcp` is **not confined to folders yet**: it reads and writes wherever your user account
+can, and `--automation-read-root` / `--automation-write-root` don't exist yet
+([#4289](https://github.com/danish0440/filmz/pull/4289)). Run it only for agents you trust with
+those files.
+
+### Agents in the open window
+
+- Who lets agents in: FilmZ's own Settings › AI Integrations › *Let AI agents use this window*
+  (`integrations.connectAgents`, off by default, also in a preferences file saved before it existed;
+  a saved Control Port alone doesn't turn it on). Allow Agent Control off keeps agents out either way. With the
+  suite's `AI-MCP` flag, the AppZ's switch decides instead (its Settings › AI agents ›
+  *Let AI agents use Craft apps*, which also writes the MCP client entries); the page then also
+  shows the agent folders and the closed-app choice.
+  On macOS, leave the `AI-MCP` flag off and use FilmZ's own setting for now: the launcher lists
+  no apps there today ([craft-launcher#1653](https://github.com/storytold/craft-launcher/issues/1653)),
+  so with the flag on the open window never takes agents. Turn the flag on once a launcher with the
+  fix ([craft-launcher#1697](https://github.com/storytold/craft-launcher/pull/1697)) is released.
+- While agents may use FilmZ, the open app serves its control channel on `127.0.0.1` for agents
+  (Settings › AI Integrations › Control Port; 0 picks a free port) with a token kept in its data folder (`agent-token`,
+  owner-only), and publishes the port, its process id and the token file in `agent-connection.json`
+  beside it. When agents are turned off, the server stops and the file goes, without a restart.
+  `filmz --control` manages its own server for the whole run instead.
+- `filmz-cli mcp` reads that file on every tool call, so the app may start, quit or change port
+  while the MCP client stays connected. It signs in with the challenge handshake: the app first
+  proves it holds the token, and the token never crosses the wire.
+- While agents may use FilmZ but it is closed, Settings › AI Integrations › When FilmZ Is
+  Closed decides (`--when-closed launch|headless|error` overrides it): open FilmZ and wait for it,
+  work without a window, or answer with an error that says to open it. A session that went headless
+  stays headless, so the project doesn't move under the agent.
+- `agent_folders` tells the agent where to put files for FilmZ and where it saves:
+  Settings › AI Integrations' folders, else `Documents/ArtCraft/Agents/FilmZ`. FilmZ does not
+  hold agents to them yet (`"confined": false`); the folder lock is
+  [#4289](https://github.com/danish0440/filmz/pull/4289).
+- Only the person changes Settings › AI Integrations: `prefs.set` and `prefs.reset` refuse the
+  `integrations` keys, `ui.set` refuses them in the Settings dialog's draft, and the dialog's OK
+  puts back values that control input (`ui.click`, `ui.type`, `ui.key`) changed, so an agent can't
+  turn itself on or widen its own folders.
+
+**Developing FilmZ.** The repository's `.mcp.json` registers both servers (`filmz` = bridge,
 `filmz-headless` = demo). Both point at `target/release/filmz-cli`, so build it first:
 
 ```sh
 cargo build --release -p filmz-cli -p filmz
-./target/release/filmz --control 9876 &      # only for the bridge server
+export FILMZ_CONTROL_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+./target/release/filmz --control 9886 &      # only for the bridge server
 claude                                           # approve the project MCP servers when asked
 ```
 
@@ -33,9 +124,28 @@ To register the server by hand, or for another MCP client, use the absolute bina
 claude mcp add filmz-headless -- /abs/path/filmz/target/release/filmz-cli mcp --demo
 ```
 
-```json
-{ "mcpServers": { "filmz": { "command": "/abs/path/filmz-cli", "args": ["mcp", "--bridge", "127.0.0.1:9876"] } } }
-```
+### Effect parameter replies
+
+`effects.setParam` returns `{"keyframes": n, "param": id, "value": value}` on success.
+The keyframe count is zero for a static parameter: this is a successful static edit,
+not a failure. `param` identifies the edited parameter and `value` reports the accepted
+value; a choice supplied by name is returned as its numeric option index. An animated
+edit reports the value written at the requested time, rather than the static fallback.
+For example, setting opacity `blend` to `"Screen"` returns
+`{"keyframes": 0, "param": "blend", "value": 8}`.
+
+`effects.addKeyframe` toggles: it returns `{"added": true, "mediaTime": t}` when it added a keyframe and
+`{"added": false, "mediaTime": t}` when it removed the one already there; `mediaTime` is where the keyframe
+is, to find it again. An explicit `time` keeps its place, outside the clip too, as in `effects.setParam`;
+only the playhead (when no `time` is given) is held to the clip's last tick. `effects.deleteKeyframe`
+returns `{"removed": true}` or `{"removed": false}` (no keyframe sat exactly at `mediaTime`).
+
+Use the optional `interp` argument to set interpolation when `effects.addKeyframe` adds a key,
+`effects.setParam` writes a new key, or `effects.toggleAnimation` seeds the first key. It accepts
+`linear`, `bezier`, `autoBezier`, `continuousBezier`, `hold`, `easeIn`, and `easeOut`, ignoring case.
+An unrecognized name uses linear. When `interp` is omitted, `effects.setParam` inherits the preceding
+key's interpolation if there is one, provided the new key was inserted without `keyframe: true`. Other
+new keys start as linear. Use `effects.setInterpolation` with `interpolation` to change an existing key.
 
 ### From an installed release
 
@@ -43,15 +153,17 @@ The release packages ship `filmz-cli` alongside the desktop app, so no build is 
 
 | Install | CLI |
 |---|---|
-| Windows (MSI) | `C:\Program Files\FilmZ\filmz-cli.exe` by default (wherever you installed it otherwise), not on `PATH` |
+| Windows (MSI) | `%LOCALAPPDATA%\Programs\ArtCraft\FilmZ\filmz-cli.exe` by default (`C:\Program Files\ArtCraft\FilmZ\filmz-cli.exe` for an all-users install, under `Program Files (x86)` instead for the 32-bit build, or wherever you installed it otherwise), not on `PATH` |
 | Linux (deb, rpm) | `/usr/bin/filmz-cli` |
-| macOS | the separate `filmz-cli-<version>-macos-<arch>.zip` release asset (the `.app` holds only the desktop app) |
+| macOS | `/Applications/FilmZ.app/Contents/MacOS/filmz-cli` (inside the app, wherever you put it), or the separate `filmz-cli-<version>-macos-<arch>.zip` release asset for use without the app |
 
 ```sh
-# Windows, default install folder
-claude mcp add filmz -- "C:\Program Files\FilmZ\filmz-cli.exe" mcp
+# Windows (PowerShell), default install folder
+claude mcp add filmz -- "$env:LOCALAPPDATA\Programs\ArtCraft\FilmZ\filmz-cli.exe" mcp
 # Linux, or macOS with the CLI unzipped onto PATH
 claude mcp add filmz -- filmz-cli mcp
+# macOS, the CLI inside the app
+claude mcp add filmz -- /Applications/FilmZ.app/Contents/MacOS/filmz-cli mcp
 ```
 
 ### Tools
@@ -66,7 +178,7 @@ claude mcp add filmz -- filmz-cli mcp
 | `project_inspect` | both | bins and items with ids, types, durations; active sequence |
 | `sequence_inspect` | both | the active sequence: tracks, clips (`start` / `end` and `sourceIn` / `sourceOut` in ticks, frames, `speed`, `reverse`: the clip plays its `sourceIn` to `sourceOut` stretch backward, `gainDb`), effects, transitions, markers (name and `comment`), playhead, selection |
 | `media_import` | both | import files by absolute path (`paths`, an array; optional `bin`, `image_sequence`) |
-| `render_frame` | both | PNG of the program frame at `seconds` (headless renders; bridge screenshots the Program monitor). Read-only: the playhead and selection are left as they were |
+| `render_frame` | both | PNG of the program frame at `seconds` (headless renders; bridge screenshots the Program monitor). Read-only: the playhead and selection are left as they were. Parallel bridge calls take turns, so each returns its own frame |
 | `ui_inspect` | bridge | UI state: tool, workspace, panels, zoom, playback, fps |
 | `ui_elements` | bridge | on-screen interactive elements with id, label and rect (`prefix` filter) |
 | `ui_click` | bridge | click by `id` or `x`,`y`; `button`, `count`, `modifiers` |
@@ -113,31 +225,59 @@ progress and stop it:
 - `file.exportMedia` with `wait: true`, an export job in `jobs.list` and each `export.queue.list`
   item carry `offlineMedia`: the offline items the export drew the placeholder for (see §2b), `[]`
   when none. The export itself still succeeds; deciding what to do about it is up to the caller.
-- Every job in `jobs.list`, and every encoding item of `export.queue.list`, carries `etaSeconds`: the
-  time left at the job's speed over the last 15 seconds, `null` until a second of progress has been
-  measured (a loudness pass, a seek) and once it is done. The app shows it as `37% · 2:05 left` in the
-  status bar, the Export queue and the Progress panel.
+- Every job in `jobs.list` carries `kind` (`export`, `quickExport`, `queue`, `preview`, `audioPreview`, or `other`). Every job and every encoding item of `export.queue.list` carries `etaSeconds`: the
+  time left at the job's speed over the last 15 seconds, measured between the batches of frames it
+  finishes and counting down in between, `null` until a second of progress has been measured (a
+  loudness pass, a seek) and once it is done. The app shows it as `37% · 2:05 left` in the status
+  bar, the Export queue and the Progress panel, each refreshed once a second.
 - With `"_meta": {"progressToken": T}` on the `tools/call`, the server sends
   `notifications/progress` `{progressToken: T, progress: <frames done>, total: <frames>, message:
   <job status>}` at most every 100 ms while frames advance. Without a token it sends none.
 - `notifications/cancelled` for the request stops the encode at the next batch (`jobs.cancel`),
-  deletes the partial output (the movie, or the frames and caption sidecar written so far) and sends
-  no response, as the MCP cancellation utility asks.
+  deletes the partial output (the movie, or the frames and caption sidecar written so far, and no
+  other export's files beside them) and sends no response, as the MCP cancellation utility asks.
 - Without `wait` the command returns `{job, path, poll: "jobs.list", cancel: "jobs.cancel"}` at
-  once: poll `jobs.list` for the job's `progress`, `etaSeconds`, `finished` and `result`, and stop it
+  once: poll `jobs.list` for the job's `kind`, `progress`, `etaSeconds`, `finished` and `result`, and stop it
   with `jobs.cancel` (`export.queue.list` lists the Export Queue only, not direct exports, #1544). Other exports (`file.exportFrame`, interchange formats, …) finish quickly and
   ignore the token.
+- An image sequence (PNG, TIFF, DPX, ... stills) never writes the path it is given: `a.png` becomes
+  `a000.png`, `a001.png` and so on. `file.exportMedia`, `export.quick` and the job's `result` then
+  name the first still as `path`, the name `file.import` takes for the sequence, and the two commands
+  add `lastPath`, the last still, and `basePath`, the name the stills are numbered from (a cancelled
+  long export's clean-up removes only the stills numbered from `basePath` with the digits of
+  `lastPath`, up to it). `filmz-cli export` prints the first and the last.
+- `file.exportMedia`, `export.quick`, `export.resolve` and `export.queue.add` also return `warnings` (an array of
+  strings, empty when none). If the default or explicitly selected In/Out range covers one
+  sequence frame and at least one mark is set, the warning suggests `range: "entire"` (#3364).
+  The export still succeeds, including with `wait: true` over MCP or the bridge. Explicit custom,
+  work-area and entire-sequence ranges are unchanged and do not warn. Queue additions collect
+  warnings from the newly added ranges. `filmz-cli export` (including `--queue`)
+  also prints the warning on stderr and suggests `--range entire`; the warning does not change
+  the exit status. Frame counts here use the sequence rate, even when the export rate differs.
+- A finished export's `result` (`file.exportMedia` with `wait: true`, its job in `jobs.list`, each
+  finished item of `export.queue.list` and `export.queue.add`) names the video encoder that ran in `encoder`: `"NVENC"` or `"VideoToolbox"`, or `"software"` for
+  FilmZ's own (absent for audio, image sequences and GIF). `hardwareEncoding: "auto"` asks for
+  a hardware encoder but does not promise one: when it declines the export (two-pass VBR, HDR, MXF,
+  no driver…) the software encoder runs, and `result.warnings` says so with the reason when there is
+  one, e.g. `hardware encoding declined (NVENC: two-pass VBR); the software H.264 encoder ran`. The
+  app logs the same line as a warning and shows it in Events after the job's "Finished" line, and
+  `filmz-cli export` (with or without `--queue`) prints it on stderr.
 - Bridge mode works the same way: the export runs as an app job (the app stays responsive and shows
   "Exporting… NN%" in its status bar) and the call returns when it is written, however long it
   takes. `filmz-cli --bridge … exec file.exportMedia … wait=true` blocks the same way.
 
 ## 2. Control channel
 
-`filmz --control 9876` (or `FILMZ_CONTROL_PORT=9876`) listens on `127.0.0.1` only. Send one
-JSON request per line and get one JSON reply per line. Full method table:
+`filmz --control 9886` (or `FILMZ_CONTROL_PORT=9886`) listens on `127.0.0.1` only. Send one
+JSON request per line and get one JSON reply per line. Set a fresh `FILMZ_CONTROL_TOKEN` for the
+desktop session as above; the CLI / MCP bridge must inherit the same variable. Raw requests must
+send it in an `auth` request once per connection (replace the placeholder below). If the listener could not
+start (port already bound, missing token), `ui.inspect` reports it under `control`; a bridge that
+reaches another program's server names that instead of a parse error. Full setup and method table:
 [control-protocol.md](control-protocol.md).
 
 ```jsonc
+{"id":0,"method":"auth","params":{"token":"<FILMZ_CONTROL_TOKEN>"}}
 {"id":1,"method":"engine.commands"}
 {"id":2,"method":"engine.execute","params":{"command":"file.openDemoProject"}}
 {"id":3,"method":"engine.execute","params":{"command":"playhead.set","params":{"seconds":2}}}
@@ -153,11 +293,12 @@ Replies look like `{"id":4,"ok":true,"result":{"cuts":2}}` or `{"id":7,"ok":fals
 Minimal client:
 
 ```python
-import json, socket
-s = socket.create_connection(("127.0.0.1", 9876)); f = s.makefile("rw")
+import json, os, socket
+s = socket.create_connection(("127.0.0.1", 9886)); f = s.makefile("rw")
 def call(method, **params):
     f.write(json.dumps({"id": 1, "method": method, "params": params}) + "\n"); f.flush()
     return json.loads(f.readline())
+call("auth", token=os.environ["FILMZ_CONTROL_TOKEN"])
 print(call("engine.execute", command="sequence.inspect"))
 ```
 
@@ -172,8 +313,18 @@ Notes:
   an audio track given as `track` places the sound alone, on that track.
   The clip lands on the frame grid: its start and its end (`time + duration`) each snap to the
   nearest frame.
-- `sequence.inspect` reports `durationFrames` as the number of frames export renders: a sequence
-  that ends partway through a frame counts that frame.
+- `sequence.inspect` reports `durationFrames` as the number of frames, at the sequence's frame
+  rate, that an Entire Sequence export renders: a sequence that ends partway through a frame
+  counts that frame. An empty sequence is the exception: it reports 0, and its export renders one
+  frame. When the sequence has video or audio, captions that run past the last clip are left out,
+  so they count in `duration` (the timeline's length) but not in `durationFrames`; a sequence of
+  only captions counts them. An export at another frame rate (the Animated GIF preset runs at 15
+  fps) can render a different number of frames; `export.resolve` reports `frames` for the chosen
+  settings and range. Entire Sequence ignores In and Out points. The default
+  In/Out range takes in the Out point's frame when there is an Out point, captions past the
+  media included, and a custom range ends where it says. With an In point past the media and no
+  Out point, the export runs to the end of the captions, or for one frame when the In point is
+  at or past their end.
 - `engine.execute` also runs UI-only commands (`tool.razor`, `playback.toggle`,
   `window.workspace.color`, `window.panel.<name>`).
 - A command that works on the selection is disabled ("no clips selected", "select a clip in the
@@ -213,13 +364,21 @@ filmz-cli --project p.fcproj export out --preset "YouTube 1080p Full HD" --start
 filmz-cli export --list-presets prores       # built-in + user presets (--data-dir for another library)
 filmz-cli --project p.fcproj exec export.queue.add preset="Apple ProRes 422 HQ" path=renders/ start=true wait=true
 echo '{"id":"file.newBin","params":{"name":"Selects"}}' | filmz-cli --project p.fcproj --save run -
-filmz-cli --bridge 127.0.0.1:9876 exec window.workspace.color   # the running app
+filmz-cli --bridge 127.0.0.1:9886 exec window.workspace.color   # the running app
 ```
 
 `key=value` values are parsed as JSON when they can be (`3.5`, `true`, `[1,2]`), otherwise taken as
 strings; dotted keys nest (`color.r=1`). `run` prints one JSON line per command
 (`{"line","id","ok","result"|"error"}`) and stops at the first failure unless `--keep-going`.
 `--save` writes back to `--project`; `--save-as path` writes elsewhere.
+
+Runs that save over the project they opened take turns, so parallel scripts don't lose edits. Each
+holds an OS lock on `.<name>.lock` next to the project from before it reads the file until it exits;
+the next one says so on stderr, waits, and then edits what the first one saved. A crash releases the
+lock, and the empty file left behind is harmless. Only these CLI runs take the lock: the desktop app,
+`mcp`, and a `file.save` line in a script run without `--save` don't. OS locks can also be unreliable
+over network shares and synced folders. If the lock can't be taken, the run warns on stderr and
+saves anyway.
 
 Media that is offline when it is needed (the file is missing, was made offline, or can't be read)
 renders as the "media not found" placeholder. `export` and `render` then name each such item on
@@ -233,9 +392,9 @@ frames: the warning stays and the exit status is 0. The export result lists the 
 `markers.exportCsv {path}` exports all markers in the active sequence, including colours hidden
 in the UI and markers outside In/Out, sorted by start then id. The UTF-8 CSV has a header and CRLF
 records; quotes, commas and embedded newlines are escaped. Columns are Sequence, Marker ID, Name,
-Comment, Kind, Color, Start Timecode, End Timecode, Duration Frames, Start Ticks, Duration Ticks and
-Frame Rate (exact numerator/denominator). Color uses the user's display label from Settings ▸
-Labels. Timecodes include the sequence's start timecode and
+Comment, Kind, Color, Start Timecode, End Timecode, Duration Frames, Start Ticks, Duration Ticks,
+Frame Rate (exact numerator/denominator), Author, and URL. Custom colors use canonical `#RRGGBB`;
+preset Color uses the user's display label from Settings ▸ Labels. Timecodes include the sequence's start timecode and
 drop-frame setting; End is exclusive, and a point marker's End equals Start. Duration Frames is
 rounded down; tick columns preserve sub-frame timing (254016000000 ticks per second).
 An empty sequence writes just the header. User text starting with a spreadsheet formula character
@@ -250,21 +409,21 @@ failed write reports an error. The menu opens the normal save dialog; cancelling
 
 For any UI change, look at the result:
 
-1. `cargo run --release -p filmz -- --control 9876`
+1. `cargo run --release -p filmz -- --control 9886`
 2. Drive the feature through the control channel or the MCP bridge: commands, then clicks and drags
    by automation id.
 3. Assert on `ui.inspect`, `ui.elements` and `sequence.inspect`.
 4. Take `ui.screenshot` (the whole window and the panel you changed) and open the PNG.
 
-Screenshots you commit must follow [AGENTS.md](../AGENTS.md) §1: FilmZ only, openly licensed
+Screenshots you commit must follow [standards/clean-room.md](https://github.com/storytold/craft-contrib/blob/main/standards/clean-room.md): FilmZ only, openly licensed
 media, sidecar and `ATTRIBUTION.md` entry.
 
 # Part 2: developing FilmZ
 
 ## 4. Orientation, in this order
 
-1. [AGENTS.md](../AGENTS.md): absolute rules (assets, clean-room, licences).
-2. [CLAUDE.md](../CLAUDE.md): working instructions and non-negotiables.
+1. [AGENTS.md](../AGENTS.md): the shared rules and the facts about this repository.
+2. [contributing.md](contributing.md): setup, checks and commits.
 3. [ROADMAP.md](../ROADMAP.md) for the summary, then [gaps.md](gaps.md) (the ranked shortfalls) first,
    [target-app-parity.md](target-app-parity.md) and [roadmap.md](roadmap.md) (milestones, current focus).
 4. [architecture.md](architecture.md), then the README and tests of the crate you'll touch.
@@ -282,7 +441,7 @@ everything you need to contribute is in the public docs above. Ask a maintainer 
    architecture section and crate README.
 2. **Plan tests first.** Write down the acceptance test before writing code.
 3. **Implement and test.**
-4. **Verify.** Run all gates (`cargo xtask ci`). For UI work, run the app with `--control`, drive it
+4. **Verify.** Run the checks for the crates you changed (contributing.md §3). For UI work, run the app with `--control`, drive it
    and look at the screenshots (§3).
 5. **Record.** Update the crate README (behaviour decisions, test results, limitations) and
    the progress docs when a milestone moves (ROADMAP.md, docs/roadmap.md, the relevant parity doc
@@ -297,7 +456,7 @@ Don't block on choices you can make yourself:
 
 - **Behaviour.** Match the publicly documented and observable behaviour of professional editors
   (help pages, published shortcut lists, using the app). Never inspect application internals
-  ([AGENTS.md](../AGENTS.md) §2). If behaviour is undocumented, choose what editors most commonly
+  ([standards/clean-room.md](https://github.com/storytold/craft-contrib/blob/main/standards/clean-room.md)). If behaviour is undocumented, choose what editors most commonly
   expect and record the choice in the crate README.
 - **Ask a human only about:**
   - licences outside the allowlist;
@@ -312,11 +471,11 @@ Don't block on choices you can make yourself:
 A feature is done when:
 
 - [ ] its command(s) are registered with label, menu path, shortcut (if any) and a parameter doc;
-- [ ] engine tests cover it, including undo/redo and the disabled case;
+- [ ] tests cover its behaviour per [testing.md](https://github.com/storytold/craft-contrib/blob/main/standards/testing.md), including undo/redo and the disabled case where they apply;
 - [ ] the UI is wired: menu, panel control and shortcut;
 - [ ] every new interactive widget has an automation id;
 - [ ] you have driven it through the control channel and reviewed a screenshot;
-- [ ] all gates pass (`cargo xtask ci`), and new assets have sidecars;
+- [ ] the checks for the crates you changed pass, and new assets have sidecars;
 - [ ] the crate README and the progress docs (ROADMAP.md, docs/gaps.md, the parity docs) are updated where relevant;
 - [ ] it is committed with its task id.
 
@@ -331,3 +490,87 @@ ROADMAP.md and [target-app-parity.md](target-app-parity.md) keep two numbers: **
   what works;
 - benchmarks state the machine, the load average and before/after on the same build;
 - don't raise a percentage without evidence a reviewer can rerun.
+
+### Add Colored Marker commands
+
+Markers ▸ Add Colored Marker has one command per marker color, `markers.add.<color>`
+(`markers.add.violet` … `markers.add.yellow`, the 16 label colors), so each color can have
+its own key in Edit ▸ Keyboard Shortcuts. They ship unbound. Each runs `markers.add` with
+its color: it adds at the playhead of the active sequence, or to the Source clip with
+`target:"source"` (a bound key does this when the Source monitor has focus), takes the same
+`time`, `name`, `comment`, `author` and `durationFrames`, and is one Undo step. A `color`
+other than `null` is an error (`null` is the same as leaving it out); use `markers.add` to
+choose any color. Through `engine.execute` they always add a marker. From a key, a button or
+the menu, on a frame that already has a marker, they open that marker's Edit Marker dialog
+instead, as Add Marker does. The menu items, `shortcuts.list` and
+`shortcuts.get` use the label names from Settings ▸ Labels; the Edit ▸ Keyboard Shortcuts dialog
+names the built-in color (its command names come from the shortcut catalogue).
+`markers.add` keeps its own key and its Green default.
+
+### Marker authors and custom colors
+
+`markers.add`, the range/chapter/Flash Cue marker commands, and `markers.edit` accept
+`author` (text, at most 1024 UTF-8 bytes without control characters) and `color` (an
+existing label name or six hex digits, optionally prefixed with `#`). Commands and CSV
+report custom colors as uppercase `#RRGGBB`. Omitting either property while editing
+preserves it; `author: null` also preserves the author, `author: ""` clears attribution,
+and choosing a preset clears custom color.
+The source-target variants of Add/Edit accept the same properties. Inspect reports
+include `author` and the effective `color`.
+
+`markers.edit` also accepts `kind:"comment|chapter|segmentation|webLink|flashCue"`.
+The editor's visible Type radio group (`markerProperties.kind`, with choices
+`markerProperties.kind.<kind>`) applies type changes with the other fields in one Undo
+step. The form dialog follows Name, Author, Time/Duration, Notes, then grouped Color
+and vertical Type choices. The editor offers Comment, Chapter, Segmentation and Web Link;
+existing legacy marker types are retained unless explicitly changed. Footer buttons follow the
+platform order and size to their content; the form's OK button saves the draft.
+It retains the same sequence/source owner.
+Notes scroll within a bounded field. Time and Duration accept only digits and colons
+in `HH:MM:SS:FF` form (three frame digits at 100 fps or higher); OK is disabled for incomplete or invalid timecodes.
+Unchecked Duration ignores its draft value and saves a point marker with zero duration.
+Text fields use normal text editing shortcuts and their own Undo/Redo history.
+
+Previous/Next (`markerProperties.previous`, `markerProperties.next`) save valid changes
+to the current marker as one Undo step, then open its neighbour in chronological order
+with marker ID breaking time ties. Navigation stays in the original sequence/source view,
+even if another is opened. Unchanged navigation adds no Undo step; invalid drafts remain
+open without moving or changing the project. Ends disable the corresponding button.
+Cancel discards only the current draft; edits saved by earlier navigation remain undoable.
+These controls change the editor, without redirecting another sequence/source playhead.
+
+Web Link markers show a separate URL field (`markerProperties.url`) and an explicit
+Open Link button (`markerProperties.openLink`). Notes remain independent. `markers.edit`
+accepts `url` (an absolute HTTP(S) address, up to 8192 UTF-8 bytes, no control characters
+or embedded credentials); an empty string clears it and omission/null retains it.
+The URL is retained across type changes. Opening uses the existing browser service
+and never occurs during playback, seeking, project load or Undo/Redo. URLs survive
+project/OTIO round trips and appear in a separate CSV column; other interchange formats
+report URL loss. Imported addresses are checked again before opening.
+
+`colors.addCustom {color:"#RRGGBB"}` saves a reusable project-local marker/clip swatch (maximum 64). Duplicate colors are no-ops. Palette additions are independently undoable from marker edits.
+Interchange imports fill missing names on existing swatches while preserving target names,
+even when the palette is full. Formats that cannot retain the saved palette warn about its
+loss even if none of its colors are assigned; FilmZ projects and OTIO retain it.
+An OTIO collection unions its timelines' saved palettes in encounter order, preserving the
+first valid name and filling missing names for retained colors. Empty later palettes do
+not clear earlier colors. Colors beyond the project's 64-entry limit produce a warning.
+
+`edit.label` also accepts a hex `label` and `saveColor:true` to save and apply a custom clip color atomically. Markers and clips share the unchanged sixteen clip presets; Red, Orange, Cyan and Pink are aliases for Rose, Mango, Teal and Magenta.
+
+Adding a marker stays immediate and does not open an editor. The dialogs described here are
+marker editing controls, opened explicitly for an existing marker.
+If a command changes or removes that marker while its editor is open, the editor and its
+native color session close with a status message; reopen it to edit the current values.
+Changes to other markers do not discard the draft.
+
+Range markers split their flag vertically, placing the left half at the start and the right
+half at the end in the Timeline, Source, and Program rulers. Both ends retain the marker's
+identity for editing; `timeline.markerEnd.<id>`, `source.markerEnd.<id>`, and
+`program.markerEnd.<id>` expose the end flags to automation. Point markers keep their whole flag.
+
+Color dialogs and form color rows host the framework `ColorPicker`, whose value-based `show`
+includes a SystemPanel row where available. The `<prefix>.native` button opens the system panel;
+`<prefix>.hex` edits the opaque color. Live changes affect the draft until its owning dialog
+applies them. Inline value wells use `ColorPopover`, with alpha only for values that carry it,
+such as gradient stops.
