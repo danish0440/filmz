@@ -54,7 +54,7 @@ fn surround() -> (Arc<Project>, ItemId, SourceMap) {
     let id = p.add_item(
         "tones51",
         Label::Iris,
-        ItemKind::Media(MediaClip {
+        ItemKind::Media(Box::new(MediaClip {
             media: MediaRef::File { path: "/tones51.wav".into() },
             info: info.clone(),
             interpret: Default::default(),
@@ -63,8 +63,10 @@ fn surround() -> (Arc<Project>, ItemId, SourceMap) {
             markers: vec![],
             offline: false,
             proxy: None,
+            proxy_made_from: None,
             identity: None,
-        }),
+            last_read: None,
+        })),
         None,
     );
     let r = FrameRate::FPS_24;
