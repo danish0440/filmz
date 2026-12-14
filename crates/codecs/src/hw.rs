@@ -8,6 +8,7 @@
 //! decode, and a hardware decoder that fails mid-stream switches to
 //! [`crate::software_video_decoder`], so registering one never makes a file undecodable.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use filmz_isobmff::{CodecConfig, SampleEntry};
@@ -125,8 +126,14 @@ pub struct NalStreamInfo {
     pub interlaced: bool,
     /// H.264 `profile_idc` / HEVC `general_profile_idc`.
     pub profile_idc: u8,
-    /// Colour of every output picture, as the software decoder reports it.
+    /// Colour of every output picture, as the software decoder reports it (the bitstream's VUI).
     pub color: filmz_color::ColorInfo,
+    /// Which of `color`'s values the bitstream gives no tag for (they are the defaults).
+    pub color_assumed: filmz_color::ColorAssumed,
+    /// The colour the whole sample entry describes (its `colr` box over the bitstream's) and
+    /// which values no tag gives, for decoders that take container colour hints. `color` stays
+    /// the bitstream's: VideoToolbox picks its output pixel format (full or video range) from it.
+    pub hint_color: Option<(filmz_color::ColorInfo, filmz_color::ColorAssumed)>,
     /// Pixel aspect ratio, as the software decoder reports it.
     pub par: (u32, u32),
     /// Pictures that may precede a picture in decoding order and follow it in output order
@@ -175,10 +182,14 @@ impl StreamInfo {
     /// with (parameter sets, a sequence header, a key frame of another format).
     pub fn parameters_changed(&self, sample: &[u8]) -> bool {
         match self {
-            Self::Nal(i) => i.nals(sample).into_iter().any(|n| {
-                n.first().is_some_and(|&h| i.is_parameter_set(i.nal_type(h)))
-                    && !i.parameter_sets.iter().any(|p| without_trailing_zeros(p) == without_trailing_zeros(n))
-            }),
+            Self::Nal(i) => {
+                let configured: HashSet<&[u8]> = i.parameter_sets.iter().map(|p| without_trailing_zeros(p)).collect();
+                let mut checked = HashSet::new();
+                i.nals(sample).into_iter().any(|n| {
+                    let n = without_trailing_zeros(n);
+                    n.first().is_some_and(|&h| i.is_parameter_set(i.nal_type(h))) && checked.insert(n) && !configured.contains(n)
+                })
+            }
             Self::Frame(i) => i.parameters_changed(sample),
         }
     }
@@ -226,13 +237,22 @@ fn read_sets(rec: &[u8], pos: &mut usize, count: usize, out: &mut Vec<Vec<u8>>) 
 }
 
 impl NalStreamInfo {
-    /// The stream info of an `avcC` / `hvcC` sample entry (`None` for other codecs).
+    /// The stream info of an `avcC` / `hvcC` sample entry (`None` for other codecs), with
+    /// `hint_color` the colour the whole entry describes (its `colr` box wins over the
+    /// bitstream's VUI, except a full-range VUI over a limited-range box, #4476).
     pub fn from_entry(e: &SampleEntry) -> Option<Result<Self>> {
         match &e.codec {
-            CodecConfig::Avc(a) => Some(Self::from_avcc(&a.to_bytes())),
-            CodecConfig::Hevc(c) => Some(Self::from_hvcc(&c.to_bytes())),
+            CodecConfig::Avc(a) => Some(Self::from_avcc(&a.to_bytes()).map(|i| i.with_hint_color(e))),
+            CodecConfig::Hevc(c) => Some(Self::from_hvcc(&c.to_bytes()).map(|i| i.with_hint_color(e))),
             _ => None,
         }
+    }
+
+    /// The colour `e` describes for decoders that take container hints: its `colr` box over the
+    /// bitstream's, with the values neither gives marked assumed.
+    fn with_hint_color(mut self, e: &SampleEntry) -> Self {
+        self.hint_color = Some(crate::stream_color::from_entry(e, self.crop.2, self.crop.3));
+        self
     }
 
     /// From an `avcC` (AVCDecoderConfigurationRecord) payload.
@@ -251,10 +271,16 @@ impl NalStreamInfo {
         if sets.len() == nsps {
             return Err(CodecError::Decode("avcC has no PPS".into()));
         }
-        let sps = filmz_h264::params::Sps::parse(&filmz_bitstream::unescape_rbsp(sps_nal.get(1..).unwrap_or_default()))
+        let sps = craft_video::h264::decode::params::Sps::parse(&filmz_bitstream::unescape_rbsp(sps_nal.get(1..).unwrap_or_default()))
             .map_err(|e| CodecError::Decode(e.to_string()))?;
         let crop = sps.crop_rect();
         let vui = sps.vui.clone().unwrap_or_default();
+        let color_assumed = crate::stream_color::assumed(&[crate::stream_color::ColorCodes {
+            primaries: vui.colour_primaries,
+            transfer: vui.transfer_characteristics,
+            matrix: vui.matrix_coefficients,
+            full_range: Some(vui.full_range),
+        }]);
         Ok(Self {
             codec: NalCodec::H264,
             length_size: avcc_length_size(avcc),
@@ -268,6 +294,8 @@ impl NalStreamInfo {
             interlaced: !sps.frame_mbs_only,
             profile_idc: sps.profile_idc,
             color: vui_color(crop.2, crop.3, vui.colour_primaries, vui.matrix_coefficients, vui.transfer_characteristics, vui.full_range),
+            color_assumed,
+            hint_color: None,
             par: sar_par(vui.sar),
             // as the software decoder's DPB (`max_reorder`)
             reorder: sps.max_num_reorder_frames().min(sps.max_dpb_frames()),
@@ -297,10 +325,16 @@ impl NalStreamInfo {
         if !sets.iter().any(|n| nal_type(n) == Some(32)) || !sets.iter().any(|n| nal_type(n) == Some(34)) {
             return Err(CodecError::Decode("hvcC lacks a VPS or PPS".into()));
         }
-        let sps = filmz_hevc::params::Sps::parse(&filmz_bitstream::unescape_rbsp(sps_nal.get(2..).unwrap_or_default()))
+        let sps = craft_video::hevc::decode::params::Sps::parse(&filmz_bitstream::unescape_rbsp(sps_nal.get(2..).unwrap_or_default()))
             .map_err(|e| CodecError::Decode(e.to_string()))?;
         let crop = sps.crop_rect();
         let vui = sps.vui.clone().unwrap_or_default();
+        let color_assumed = crate::stream_color::assumed(&[crate::stream_color::ColorCodes {
+            primaries: vui.colour_primaries,
+            transfer: vui.transfer_characteristics,
+            matrix: vui.matrix_coefficients,
+            full_range: Some(vui.full_range),
+        }]);
         Ok(Self {
             codec: NalCodec::Hevc,
             length_size,
@@ -314,6 +348,8 @@ impl NalStreamInfo {
             interlaced: false,
             profile_idc: sps.ptl.profile_idc,
             color: vui_color(crop.2, crop.3, vui.colour_primaries, vui.matrix_coefficients, vui.transfer_characteristics, vui.full_range),
+            color_assumed,
+            hint_color: None,
             par: sar_par(vui.sar),
             reorder: sps.max_num_reorder as usize,
         })
@@ -425,6 +461,8 @@ mod tests {
             interlaced: false,
             profile_idc: 1,
             color: filmz_color::ColorInfo::REC709,
+            color_assumed: filmz_color::ColorAssumed::default(),
+            hint_color: None,
             par: (1, 1),
             reorder: 0,
         }
@@ -455,5 +493,17 @@ mod tests {
         assert!(!info.parameters_changed(&sample(&[&hvcc_pps[..], &[0, 0]].concat())), "nor are several");
         assert!(info.parameters_changed(&sample(&hvcc_pps[..6])), "a missing byte that is not zero is a change");
         assert!(info.parameters_changed(&sample(&[0x44, 0x01, 0xe0, 0xf7, 0xc0, 0x4c, 0x91])), "another PPS is a change");
+    }
+
+    #[test]
+    fn repeated_parameter_sets_are_checked_once_per_distinct_nal() {
+        let pps = vec![0x44, 0x01, 0xe0, 0xf7, 0xc0, 0x4c, 0x90];
+        let info = StreamInfo::Nal(hevc_info(std::iter::repeat_n(pps.clone(), 256).collect()));
+        let mut sample = Vec::new();
+        for _ in 0..256 {
+            sample.extend_from_slice(&(pps.len() as u32).to_be_bytes());
+            sample.extend_from_slice(&pps);
+        }
+        assert!(!info.parameters_changed(&sample));
     }
 }
