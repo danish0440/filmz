@@ -48,6 +48,16 @@ const NV16_VIDEO: u32 = u32::from_be_bytes(*b"422v");
 const NV16_FULL: u32 = u32::from_be_bytes(*b"422f");
 const P210_VIDEO: u32 = u32::from_be_bytes(*b"x422");
 const P210_FULL: u32 = u32::from_be_bytes(*b"xf22");
+/// H.264 and HEVC parameter parsing both enforce a maximum decoded-picture
+/// buffer and reorder depth of 16 pictures.
+const MAX_REORDER_DEPTH: usize = 16;
+
+fn validate_reorder_depth(reorder: usize) -> std::result::Result<(), String> {
+    if reorder > MAX_REORDER_DEPTH {
+        return Err("VideoToolbox reorder depth is too large".into());
+    }
+    Ok(())
+}
 
 /// How decoded buffers are laid out and what each output picture carries.
 #[derive(Clone, Debug)]
@@ -437,6 +447,7 @@ impl VtDecoder {
     /// A decoder for the stream, or why VideoToolbox does not take it (unsupported format, no
     /// hardware decoder, session creation failed).
     pub fn new(info: NalStreamInfo) -> std::result::Result<Self, String> {
+        validate_reorder_depth(info.reorder)?;
         let layout = layout(&info)?;
         if !hardware_available(info.codec) {
             return Err("no hardware decoder".into());
@@ -567,5 +578,46 @@ impl VideoDecoder for VtDecoder {
 
     fn is_disposable(&self, sample: &[u8]) -> bool {
         self.info.is_disposable(sample)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reorder_depth_matches_supported_stream_limits() {
+        assert!(validate_reorder_depth(MAX_REORDER_DEPTH).is_ok());
+        assert!(validate_reorder_depth(MAX_REORDER_DEPTH + 1).is_err());
+    }
+
+    /// The sample entry's `colr` box is a Media Foundation hint: the pixel format asked of
+    /// VideoToolbox (full-range `420f` or video-range `420v`) stays the bitstream's VUI range.
+    #[test]
+    fn layout_range_follows_the_vui_not_the_container_hint() {
+        let info = NalStreamInfo {
+            codec: NalCodec::H264,
+            length_size: 4,
+            highest_tid: None,
+            parameter_sets: Vec::new(),
+            coded: (1920, 1080),
+            crop: (0, 0, 1920, 1080),
+            chroma_format_idc: 1,
+            bit_depth_luma: 8,
+            bit_depth_chroma: 8,
+            interlaced: false,
+            profile_idc: 100,
+            color: filmz_color::ColorInfo { range: filmz_color::Range::Limited, ..filmz_color::ColorInfo::REC709 },
+            color_assumed: filmz_color::ColorAssumed::default(),
+            hint_color: Some((
+                filmz_color::ColorInfo { range: filmz_color::Range::Full, ..filmz_color::ColorInfo::REC709 },
+                filmz_color::ColorAssumed::default(),
+            )),
+            par: (1, 1),
+            reorder: 0,
+        };
+        let layout = layout(&info).expect("a layout");
+        assert_eq!(layout.pixel_format, NV12_VIDEO, "the VUI says video range");
+        assert_eq!(layout.color.range, filmz_color::Range::Limited);
     }
 }
