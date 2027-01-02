@@ -14,7 +14,7 @@ use crate::remove_orphan_transitions;
 
 /// Media-time slack when comparing the pieces of a cut (speed changes round each piece's source
 /// range to whole ticks).
-const MEDIA_SLACK: i64 = 2;
+pub(super) const MEDIA_SLACK: u64 = 2;
 
 /// Whether the cut between adjacent items `a` (left) and `b` (right) is a through edit: same
 /// source, same speed and direction, and `b` continues `a` in media time.
@@ -22,13 +22,26 @@ pub fn is_through_edit(a: &TrackItem, b: &TrackItem) -> bool {
     if a.end() != b.start || a.item != b.item || a.speed != b.speed || a.reverse != b.reverse || a.multicam != b.multicam {
         return false;
     }
+    if a.enabled != b.enabled
+        || a.gain_db != b.gain_db
+        || a.effects != b.effects
+        || a.scale_to_frame != b.scale_to_frame
+        || a.hold_filters != b.hold_filters
+        || a.time_interpolation != b.time_interpolation
+        || a.field_options != b.field_options
+        || a.audio_stream != b.audio_stream
+        || a.source_channels != b.source_channels
+        || a.maintain_pitch != b.maintain_pitch
+    {
+        return false;
+    }
     match (a.frame_hold, b.frame_hold) {
         (None, None) => {}
         (Some(x), Some(y)) => return x == y,
         _ => return false,
     }
-    let diff = if a.reverse { b.source_out() - a.source_in } else { b.source_in - a.source_out() };
-    diff.0.abs() <= MEDIA_SLACK
+    let (end, start) = if a.reverse { (b.source_out(), a.source_in) } else { (a.source_out(), b.source_in) };
+    end.0.abs_diff(start.0) <= MEDIA_SLACK
 }
 
 /// One through edit on a track.
@@ -161,6 +174,7 @@ mod tests {
 
     fn item(id: u64, start: i64, dur: i64, src: i64) -> TrackItem {
         TrackItem {
+            custom_label_color: None,
             id: ClipId(id),
             item: ItemId(1),
             name: "c".into(),
@@ -181,6 +195,7 @@ mod tests {
             essential: None,
             multicam: None,
             time_interpolation: Default::default(),
+            maintain_pitch: false,
             hold_filters: false,
             field_options: None,
             source_channels: Vec::new(),
@@ -215,6 +230,21 @@ mod tests {
     }
 
     #[test]
+    fn pieces_with_different_settings_are_not_through_edits() {
+        // Maintain Audio Pitch: joining would play one half stretched and the other resampled
+        let tweaks: [fn(&mut TrackItem); 4] = [|t| t.enabled = false, |t| t.gain_db = -20.0, |t| t.scale_to_frame = true, |t| t.maintain_pitch = true];
+        for tweak in tweaks {
+            let mut q = seq_with(vec![item(10, 0, 100, 500)]);
+            let mut n = 1000;
+            razor(&mut q, &[], Tick(40), &mut ctx(&mut n));
+            tweak(&mut q.video_tracks[0].items[1]);
+            assert!(through_edits(&q).is_empty());
+            assert_eq!(join_through_edits(&mut q, &[]), 0);
+            assert_eq!(q.video_tracks[0].items.len(), 2);
+        }
+    }
+
+    #[test]
     fn reversed_and_speed_changed_pieces_join() {
         for (speed, reverse) in [(1.0, true), (1.5, false), (0.7, true)] {
             let mut it = item(10, 0, 99, 500);
@@ -227,7 +257,7 @@ mod tests {
             join_through_edits(&mut q, &[]);
             let j = &q.video_tracks[0].items[0];
             assert_eq!((j.start, j.duration), (it.start, it.duration));
-            assert!((j.source_in - it.source_in).0.abs() <= MEDIA_SLACK, "speed {speed} reverse {reverse}: {:?} vs {:?}", j.source_in, it.source_in);
+            assert!(j.source_in.0.abs_diff(it.source_in.0) <= MEDIA_SLACK, "speed {speed} reverse {reverse}: {:?} vs {:?}", j.source_in, it.source_in);
         }
     }
 

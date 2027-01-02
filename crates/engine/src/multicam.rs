@@ -8,7 +8,7 @@
 //! | `clip.multicamEnable` | Clip ▸ Multi-Camera ▸ Enable | toggle multi-camera behaviour of nested clips |
 //! | `clip.multicamFlatten` | Clip ▸ Multi-Camera ▸ Flatten | replace multi-camera clips by the clips their angle shows |
 //! | `multicam.switchAngle` | | set the angle of clips (keys 1–9 when stopped, clicking an angle) |
-//! | `multicam.recordStart` / `multicam.cut` / `multicam.recordStop` | | live switching while playing: one undo step per pass |
+//! | `multicam.recordStart` / `multicam.cut` / `multicam.recordStop` | | live switching while playing: one undo step per pass (`hold`: playback stopped by itself, and the camera keys pressed before the stop showed still cut in this pass) |
 //! | `multicam.selectCamera1`…`9` | keys 1–9 | while recording: cut to camera N; stopped: switch the clip at the playhead |
 //! | `multicam.cutToCamera1`…`9` | Ctrl+1–9 | add an edit at the playhead and show camera N from there |
 //! | `multicam.audioFollowsVideo` | | switching video switches the linked audio clips too |
@@ -31,23 +31,25 @@ use filmz_edit as edit;
 use filmz_edit::EditCtx;
 use filmz_edit::multicam::Cut;
 use filmz_project::{
-    BinEntry, Camera, ClipId, ItemId, ItemKind, Label, MergedClip, MulticamAudio, MulticamSel, MulticamSource, Project, Sequence, SequenceSettings, Track,
-    TrackId, TrackItem, TrackKind, resolve_auto_points,
+    BinEntry, Camera, ClipId, ItemId, Label, MergedClip, MulticamAudio, MulticamSel, MulticamSource, Project, Sequence, SequenceSettings, Track, TrackId,
+    TrackItem, TrackKind, resolve_auto_points,
 };
 use filmz_time::{FrameRate, Tick, TimeRange};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{CommandSpec, always, bad, bool_p, clips_p, has_selection, has_seq, item_p, str_p, time_p, track_p, u64_p, with_links};
+use crate::commands::{
+    AudioPlacementSpec, CommandSpec, always, audio_placement_specs, bad, bool_p, clips_p, has_selection, has_seq, item_p, str_p, time_p, track_p, u64_p,
+    with_links,
+};
 use crate::sync::{self, Method, SyncClip};
 use crate::{EngineError, MediaPool, Result, Session};
 
 type Run = fn(&mut Session, &Value) -> Result<Value>;
 type Enabled = fn(&Session) -> std::result::Result<(), String>;
 
-#[allow(clippy::too_many_arguments)]
 fn spec(id: &'static str, label: &'static str, menu: &'static [&'static str], params: &'static str, enabled: Enabled, run: Run, journal: bool) -> CommandSpec {
-    CommandSpec { id, label, menu, shortcut: None, params, enabled, run, journal }
+    CommandSpec { id, label, menu, shortcut: None, params, enabled, run, journal, named: crate::commands::NamedKeys::NONE }
 }
 
 macro_rules! camera_keys {
@@ -62,6 +64,7 @@ macro_rules! camera_keys {
                 enabled: has_seq,
                 run: |s, p| cut(s, &on_page(with_camera(p, $n))),
                 journal: true,
+                named: crate::commands::NamedKeys::NONE,
             },
             CommandSpec {
                 id: concat!("multicam.cutToCamera", $n),
@@ -72,6 +75,7 @@ macro_rules! camera_keys {
                 enabled: has_seq,
                 run: |s, p| cut_to_camera(s, &on_page(with_camera(p, $n))),
                 journal: true,
+                named: crate::commands::NamedKeys::NONE,
             },
         )*]
     };
@@ -140,7 +144,7 @@ fn base_commands() -> Vec<CommandSpec> {
             "clip.synchronize",
             "Synchronize…",
             &["Clip"],
-            r#"{"method":"in|out|timecode|marker|audio","clips":[id]?,"reference":clip?,"track":"V1"|"A1"?,"ignoreHours":bool?,"marker":str?,"offset":frames?}"#,
+            r#"{"method":"in|out|timecode|marker|audio","clips":[id]?,"reference":clip?,"track":"V1"|"A1"?,"ignoreHours":bool?,"marker":str?,"offset":frames?,"moveUnreliable":bool=false}"#,
             can_synchronize,
             synchronize,
             true,
@@ -176,7 +180,7 @@ fn base_commands() -> Vec<CommandSpec> {
         ),
         spec("multicam.recordStart", "Start Multi-Camera Recording", &[], r#"{"time":ticks?}"#, has_seq, record_start, false),
         spec("multicam.cut", "Cut to Camera", &[], r#"{"camera":1..16|"angle":0-based,"time":ticks?,"videoOnly":bool?}"#, has_seq, cut, true),
-        spec("multicam.recordStop", "Stop Multi-Camera Recording", &[], r#"{"time":ticks?}"#, always, record_stop, true),
+        spec("multicam.recordStop", "Stop Multi-Camera Recording", &[], r#"{"time":ticks?,"hold":bool?}"#, always, record_stop, true),
         spec("multicam.audioFollowsVideo", "Multi-Camera Audio Follows Video", &[], r#"{"enabled":bool?}"#, always, audio_follows, true),
         spec(
             "multicam.editCameras",
@@ -221,6 +225,7 @@ fn base_commands() -> Vec<CommandSpec> {
             enabled: always,
             run: grid_info,
             journal: false,
+            named: crate::commands::NamedKeys::NONE,
         },
         CommandSpec {
             id: "multicam.inspect",
@@ -231,6 +236,7 @@ fn base_commands() -> Vec<CommandSpec> {
             enabled: always,
             run: inspect,
             journal: false,
+            named: crate::commands::NamedKeys::NONE,
         },
     ]
 }
@@ -344,6 +350,33 @@ fn placed_item(p: &mut Project, item: ItemId, kind: TrackKind, exact: Tick, rang
     Some(ti)
 }
 
+/// How many audio clips `item` takes: one per audio stream, as Timeline placement lays them out.
+fn audio_clips(p: &Project, item: ItemId) -> Vec<AudioPlacementSpec> {
+    audio_placement_specs(&[], p.resolve_media(item).map_or(1, |(_, m, _)| m.info.audio_streams.len()))
+}
+
+/// [`placed_item`] for the sound of `item`: one clip per audio stream, in stream order.
+fn placed_audio(p: &mut Project, item: ItemId, exact: Tick, range: TimeRange, settings: &SequenceSettings) -> Option<Vec<TrackItem>> {
+    audio_clips(p, item)
+        .into_iter()
+        .map(|spec| {
+            let mut a = placed_item(p, item, TrackKind::Audio, exact, range, settings)?;
+            a.audio_stream = spec.audio_stream;
+            // Interpret Footage's channel map describes stream 0 only
+            if spec.audio_stream > 0 {
+                a.source_channels.clear();
+            }
+            Some(a)
+        })
+        .collect()
+}
+
+/// Refuse more audio tracks than a sequence holds.
+fn check_audio_tracks(cmd: &str, n: usize) -> Result<()> {
+    let max = crate::sequence_tools::MAX_TRACKS;
+    if n > max { Err(bad(cmd, format!("a sequence has at most {max} audio tracks, and these clips need {n}"))) } else { Ok(()) }
+}
+
 fn sync_source_size(p: &Project, item: ItemId) -> Option<(u32, u32)> {
     p.resolve_media(item).and_then(|(_, media, _)| media.info.video.as_ref().map(|video| (video.width, video.height)))
 }
@@ -410,30 +443,39 @@ fn synchronize(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let clips: Vec<SyncClip> = units.iter().map(|u| sync::timeline_clip(&s.project, &u.rep)).collect();
     let anchors = sync::anchors(s, &clips, reference, &method, offset_p(p, rate))?;
+    // An audio match too weak to trust (`reliable: false`) leaves its clips where they are, as a
+    // clip with no match stays put; they are listed in `skipped`. `moveUnreliable` moves them.
+    let move_unreliable = bool_p(p, "moveUnreliable").unwrap_or(false);
+    let stays: Vec<bool> = anchors.iter().map(|a| !move_unreliable && a.audio.is_some_and(|r| !r.reliable())).collect();
     // timeline time of each unit's anchor must equal the reference's
     let at = |u: &Unit, a: Tick| u.rep.start + Tick(((a - u.rep.source_in).0 as f64 / u.rep.speed.abs().max(1e-9)).round() as i64);
     let t_ref = at(&units[reference], anchors[reference].anchor);
-    let mut deltas: Vec<Tick> = units.iter().zip(&anchors).map(|(u, a)| t_ref - at(u, a.anchor)).collect();
-    // nothing may move before the sequence start: shift everything (reference too) right
+    let mut deltas: Vec<Tick> = units.iter().zip(&anchors).zip(&stays).map(|((u, a), stay)| if *stay { Tick::ZERO } else { t_ref - at(u, a.anchor) }).collect();
+    // nothing may move before the sequence start: shift everything that moves (reference too) right
     let min_start = units
         .iter()
         .zip(&deltas)
-        .flat_map(|(u, d)| u.members.iter().filter_map(|m| pos(*m)).map(move |x| x.2.start + *d).collect::<Vec<_>>())
+        .zip(&stays)
+        .filter(|(_, stay)| !**stay)
+        .flat_map(|((u, d), _)| u.members.iter().filter_map(|m| pos(*m)).map(move |x| x.2.start + *d).collect::<Vec<_>>())
         .min()
         .unwrap_or(Tick::ZERO);
     if min_start < Tick::ZERO {
-        deltas.iter_mut().for_each(|d| *d -= min_start);
+        deltas.iter_mut().zip(&stays).filter(|(_, stay)| !**stay).for_each(|(d, _)| *d -= min_start);
     }
     let mut moved = 0usize;
     let mut placements: Vec<(TrackId, TrackItem)> = Vec::new();
     let mut remove: Vec<ClipId> = Vec::new();
-    for (u, d) in units.iter().zip(&deltas) {
+    // where each unit's clip starts after the edit, for the report: a moved clip lands on a frame
+    let mut starts: Vec<Tick> = units.iter().map(|u| u.rep.start).collect();
+    for ((u, d), reported) in units.iter().zip(&deltas).zip(&mut starts) {
         if *d == Tick::ZERO {
             continue;
         }
         moved += 1;
         // frame-aligned start, sub-frame remainder taken from the source In
         let (start, shift) = frame_align(u.rep.start + *d, rate);
+        *reported = start;
         let dd = start - u.rep.start;
         for m in &u.members {
             let Some((tid, it)) = q.find_item(*m) else { continue };
@@ -447,8 +489,23 @@ fn synchronize(s: &mut Session, p: &Value) -> Result<Value> {
             placements.push((tid, it));
         }
     }
-    let starts: Vec<Tick> = units.iter().zip(&deltas).map(|(u, d)| u.rep.start + *d).collect();
+    // A clip left in place must stay whole: if a moving clip would land on it, the overwrite would
+    // trim it, so refuse the whole sync and change nothing.
+    let kept: Vec<(TrackId, &TrackItem)> =
+        units.iter().zip(&stays).filter(|(_, stay)| **stay).flat_map(|(u, _)| u.members.iter().filter_map(|m| q.find_item(*m))).collect();
+    for (tid, it) in &placements {
+        if let Some((_, k)) = kept.iter().find(|(kt, k)| kt == tid && it.start < k.end() && k.start < it.end()) {
+            return Err(bad(
+                cmd,
+                format!(
+                    "`{}` (clip {}) stays where it is because its audio does not match, but `{}` (clip {}) would move onto it on the same track; nothing was changed. Move one of them to another track, or pass `moveUnreliable`",
+                    k.name, k.id.0, it.name, it.id.0
+                ),
+            ));
+        }
+    }
     let rep = sync::report(&clips, &anchors, &starts, rate);
+    let skipped: Vec<u64> = units.iter().zip(&stays).filter(|(_, stay)| **stay).flat_map(|(u, _)| u.members.iter().map(|c| c.0)).collect();
     if moved > 0 {
         let media = s.media.clone();
         s.edit(&format!("Synchronize ({})", method.name()), |pr, st| {
@@ -462,7 +519,7 @@ fn synchronize(s: &mut Session, p: &Value) -> Result<Value> {
             })
         })?;
     }
-    Ok(json!({"moved": moved, "reference": reference, "clips": rep}))
+    Ok(json!({"moved": moved, "reference": reference, "clips": rep, "skipped": skipped}))
 }
 
 // ---------------------------------------------------------------- Merge Clips / Create Multi-Camera
@@ -497,18 +554,8 @@ fn sync_items(s: &Session, items: &[ItemId], cmd: &str) -> Result<Vec<SyncClip>>
 }
 
 fn settings_for(s: &Session, item: ItemId) -> SequenceSettings {
-    let media = match s.project.item(item).map(|i| &i.kind) {
-        Some(ItemKind::Media(m)) => Some(m),
-        Some(ItemKind::Subclip { parent, .. }) => s.project.item(*parent).and_then(|i| i.as_media()),
-        _ => None,
-    };
-    let mut st = media.map(crate::commands::default_seq_settings_for).unwrap_or_default();
-    if let Some(m) = s.project.item(item).and_then(|i| i.as_media())
-        && let Some(r) = m.interpret.frame_rate
-    {
-        st.frame_rate = r;
-    }
-    st
+    // a subclip's picture and rate are those of the media its chain of subclips ends in
+    s.project.resolve_media(item).map(|(_, m, _)| crate::commands::default_seq_settings_for(m)).unwrap_or_default()
 }
 
 fn processed_bin(p: &mut Project) -> filmz_project::BinId {
@@ -549,7 +596,9 @@ fn merge_clips(s: &mut Session, p: &Value) -> Result<Value> {
     let video = videos.first().map(|_| clips[0].item);
     let vid_audio = video.is_some() && has_a(&clips[0]) && !remove_video_audio;
     let audio_items: Vec<usize> = (1..clips.len()).collect();
-    let n_audio = audio_items.len() + vid_audio as usize;
+    let sounding = audio_items.iter().map(|&i| clips[i].item).chain(vid_audio.then(|| clips[0].item));
+    let n_audio = sounding.map(|item| audio_clips(&s.project, item).len()).sum();
+    check_audio_tracks(cmd, n_audio)?;
     let rep = sync::report(&clips, &anchors, &starts, rate);
     let bin = s.project.root.parent_of(clips[0].item).filter(|b| *b != s.project.root.id);
     let id = s.edit("Merge Clips", |pr, st| {
@@ -562,15 +611,17 @@ fn merge_clips(s: &mut Session, p: &Value) -> Result<Value> {
             v.link = Some(link);
             v_items.push(v);
             if vid_audio {
-                let mut a = placed_item(pr, clips[0].item, TrackKind::Audio, starts[0], clips[0].range, &settings).ok_or_else(|| bad(cmd, "bad clip"))?;
-                a.link = Some(link);
-                a_items.push(a);
+                for mut a in placed_audio(pr, clips[0].item, starts[0], clips[0].range, &settings).ok_or_else(|| bad(cmd, "bad clip"))? {
+                    a.link = Some(link);
+                    a_items.push(a);
+                }
             }
         }
         for &i in &audio_items {
-            let mut a = placed_item(pr, clips[i].item, TrackKind::Audio, starts[i], clips[i].range, &settings).ok_or_else(|| bad(cmd, "bad audio clip"))?;
-            a.link = Some(link);
-            a_items.push(a);
+            for mut a in placed_audio(pr, clips[i].item, starts[i], clips[i].range, &settings).ok_or_else(|| bad(cmd, "bad audio clip"))? {
+                a.link = Some(link);
+                a_items.push(a);
+            }
         }
         let q = pr.sequence_mut(sid).ok_or(EngineError::NoSequence)?;
         for (t, it) in q.video_tracks.iter_mut().zip(v_items) {
@@ -627,7 +678,8 @@ fn create_multicam(s: &mut Session, p: &Value) -> Result<Value> {
     let flags: Vec<(bool, bool)> = clips.iter().map(|c| (has_v(s, c), has_a(s, c))).collect();
     let names: Vec<String> = clips.iter().enumerate().map(|(i, c)| camera_name(&s.project, c.item, &names_mode, i + 1)).collect();
     let nv = flags.iter().filter(|f| f.0).count();
-    let na = flags.iter().filter(|f| f.1).count();
+    let na = clips.iter().zip(&flags).filter(|(_, f)| f.1).map(|(c, _)| audio_clips(&s.project, c.item).len()).sum::<usize>();
+    check_audio_tracks(cmd, na)?;
     let id = s.edit("Create Multi-Camera Source Sequence", |pr, st| {
         let sid = pr.new_sequence(&name, settings.clone(), nv, na.max(1), None);
         let mut cameras = Vec::new();
@@ -639,7 +691,7 @@ fn create_multicam(s: &mut Session, p: &Value) -> Result<Value> {
         };
         for (k, c) in clips.iter().enumerate() {
             let (hv, ha) = flags[k];
-            let link = (hv && ha).then(|| pr.alloc_id());
+            let link = (ha && (hv || audio_clips(pr, c.item).len() > 1)).then(|| pr.alloc_id());
             let mut cam = Camera { name: names[k].clone(), video_track: None, audio_tracks: Vec::new(), enabled: true, source: Some(c.item) };
             if hv {
                 let mut v = placed_item(pr, c.item, TrackKind::Video, starts[k], c.range, &settings).ok_or_else(|| bad(cmd, "bad clip"))?;
@@ -649,11 +701,12 @@ fn create_multicam(s: &mut Session, p: &Value) -> Result<Value> {
                 vi += 1;
             }
             if ha {
-                let mut a = placed_item(pr, c.item, TrackKind::Audio, starts[k], c.range, &settings).ok_or_else(|| bad(cmd, "bad clip"))?;
-                a.link = link;
-                placed.push((TrackKind::Audio, ai, a));
-                cam.audio_tracks.push(atracks[ai]);
-                ai += 1;
+                for mut a in placed_audio(pr, c.item, starts[k], c.range, &settings).ok_or_else(|| bad(cmd, "bad clip"))? {
+                    a.link = link;
+                    placed.push((TrackKind::Audio, ai, a));
+                    cam.audio_tracks.push(atracks[ai]);
+                    ai += 1;
+                }
             }
             cameras.push(cam);
         }
@@ -831,23 +884,6 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     let media = s.media.clone();
     let n = targets.len();
     let ids = s.edit("Flatten Multi-Camera", |pr, st| {
-        // extra audio tracks needed for sources whose audio spans several tracks
-        let need_a = targets
-            .iter()
-            .filter(|t| t.0 == TrackKind::Audio)
-            .map(|(_, ti, it)| {
-                let nq = project.sequence(it.item).map(|nq| audible(nq, it).len()).unwrap_or(1);
-                ti + nq.max(1)
-            })
-            .max()
-            .unwrap_or(0);
-        let have = pr.sequence(seq_id).map(|q| q.audio_tracks.len()).unwrap_or(0);
-        for k in have..need_a {
-            let id = TrackId(pr.alloc_id());
-            if let Some(q) = pr.sequence_mut(seq_id) {
-                q.audio_tracks.push(Track::new(id, TrackKind::Audio, format!("Audio {}", k + 1)));
-            }
-        }
         let new_ids = seq_edit(pr, seq_id, &media, |seq, ctx| {
             let mut links = HashMap::new();
             let mut out = Vec::new();
@@ -863,10 +899,17 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
                         }
                     }
                     TrackKind::Audio => {
+                        // The source's first audio track takes the clip's place; each further one
+                        // goes to a free track below the one before it.
+                        let mut row = *ti;
                         for (k, at) in audible(nested, it).iter().enumerate() {
                             let Some(nt) = nested.audio_tracks.iter().find(|x| x.id == *at) else { continue };
-                            let Some(dest) = seq.audio_tracks.get(ti + k).map(|t| t.id) else { continue };
-                            pieces.extend(edit::multicam::flatten_items(it, nt, ctx, &mut links)?.into_iter().map(|x| (dest, x)));
+                            let flat = edit::multicam::flatten_items(it, nt, ctx, &mut links)?;
+                            if k > 0 {
+                                row = free_audio_track(seq, *ti, row, &flat, ctx)?;
+                            }
+                            let Some(dest) = seq.audio_tracks.get(row).map(|t| t.id) else { continue };
+                            pieces.extend(flat.into_iter().map(|x| (dest, x)));
                         }
                     }
                 }
@@ -878,6 +921,24 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(new_ids)
     })?;
     Ok(json!({"flattened": n, "clips": ids.iter().map(|c| c.0).collect::<Vec<_>>()}))
+}
+
+/// The first audio track below index `after` that can take `pieces` without overwriting anything:
+/// unlocked, muted and soloed like the track at `own`, and empty where they go. Adds a track at the
+/// bottom when there is none, with the same mute and solo. Returns its index.
+fn free_audio_track(seq: &mut Sequence, own: usize, after: usize, pieces: &[TrackItem], ctx: &mut EditCtx) -> Result<usize> {
+    let (muted, solo) = seq.audio_tracks.get(own).map_or((false, false), |t| (t.muted, t.solo));
+    let free = |t: &Track| !t.locked && t.muted == muted && t.solo == solo && pieces.iter().all(|x| edit::track_range_empty(t, x.range()));
+    if let Some((i, _)) = seq.audio_tracks.iter().enumerate().skip(after.saturating_add(1)).find(|(_, t)| free(t)) {
+        return Ok(i);
+    }
+    let n = seq.audio_tracks.len();
+    check_audio_tracks("clip.multicamFlatten", n.saturating_add(1))?;
+    let mut track = Track::new(TrackId(ctx.alloc()), TrackKind::Audio, format!("Audio {}", n.saturating_add(1)));
+    track.muted = muted;
+    track.solo = solo;
+    seq.audio_tracks.push(track);
+    Ok(n)
 }
 
 /// Audio tracks of `nested` a multi-camera audio clip plays.
@@ -903,6 +964,10 @@ pub struct Recorder {
     pub cuts: Vec<Cut>,
     /// The multi-camera source being switched (fixed by the first cut).
     pub source: Option<ItemId>,
+    /// Playback stopped by itself (its end or a stop point) at this time, and the pass is held open
+    /// for the camera keys pressed before that stop was on screen: they cut at this time, and the
+    /// pass ends at the next `multicam.recordStop` or before any other edit.
+    pub held: Option<Tick>,
     /// The project before the pass's first cut.
     base: Option<Arc<Project>>,
     key: String,
@@ -913,6 +978,20 @@ impl Recorder {
     pub fn active(&self) -> bool {
         self.seq.is_some()
     }
+    pub fn held(&self) -> bool {
+        self.active() && self.held.is_some()
+    }
+}
+
+/// Commands a held pass takes in (camera keys and the recorder's own); any other editing command
+/// ends it first, so an undo, say, takes back the whole pass.
+pub(crate) fn keeps_held_pass(id: &str) -> bool {
+    matches!(id, "multicam.cut" | "multicam.recordStop") || id.starts_with("multicam.selectCamera") || id.starts_with("multicam.cutToCamera")
+}
+
+/// End a held pass (see [`Recorder::held`]).
+pub(crate) fn close_held(s: &mut Session) -> Result<Value> {
+    record_stop(s, &json!({}))
 }
 
 const RECORD_LABEL: &str = "Record Multi-Camera";
@@ -947,26 +1026,23 @@ fn apply_pass(s: &mut Session, end: Tick) -> Result<usize> {
 
 fn cut(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "multicam.cut";
-    let t = time_p(s, p, "").unwrap_or(s.playhead());
+    let t = time_p(s, p, "").or(s.mcrec.held.filter(|_| s.mcrec.active())).unwrap_or(s.playhead());
     if !s.mcrec.active() || s.mcrec.seq != s.state.active_sequence {
         // stopped: switch the clip at the playhead
         return switch_angle(s, p);
     }
-    let (_, clip) = multicam_clip_at(s, t).ok_or_else(|| EngineError::Other("no multi-camera clip at the playhead".into()))?;
+    let (video_track, clip) = multicam_clip_at(s, t).ok_or_else(|| EngineError::Other("no multi-camera clip at the playhead".into()))?;
     let angle = angle_p(s, p, clip.item, cmd)?;
     if s.mcrec.tracks.is_empty() {
         let q = s.active_sequence().ok_or(EngineError::NoSequence)?;
-        let mut tracks: Vec<TrackId> =
-            q.video_tracks.iter().filter(|tr| tr.item_at(t).is_some_and(|i| i.item == clip.item && i.multicam.is_some())).map(|tr| tr.id).collect();
-        tracks.truncate(1);
-        if s.state.multicam_audio_follows_video && !bool_p(p, "videoOnly").unwrap_or(false) {
-            let partners = audio_partners(q, &clip);
-            tracks.extend(q.audio_tracks.iter().filter(|tr| tr.items.iter().any(|i| partners.contains(&i.id))).map(|tr| tr.id));
-        }
+        let partners = audio_partners(q, &clip);
+        let mut tracks = vec![video_track];
+        tracks.extend(q.audio_tracks.iter().filter(|tr| tr.items.iter().any(|i| partners.contains(&i.id))).map(|tr| tr.id));
         s.mcrec.tracks = tracks;
     }
     s.mcrec.source = Some(clip.item);
-    s.mcrec.cuts.push(Cut { time: t, angle });
+    let switch_audio = s.state.multicam_audio_follows_video && !bool_p(p, "videoOnly").unwrap_or(false);
+    s.mcrec.cuts.push(Cut { time: t, angle, switch_audio });
     // provisional: the new angle runs to the end of this multi-camera clip (its contiguous pieces)
     // until the pass stops
     let end = s
@@ -1003,7 +1079,7 @@ fn cut_to_camera(s: &mut Session, p: &Value) -> Result<Value> {
         clips.extend(audio_partners(q, &clip));
     }
     let n = s.edit_sequence("Cut to Camera", |seq, ctx, _| {
-        let new = edit::razor_items(seq, &clips, t, ctx);
+        let new = edit::split_items(seq, &clips, t, ctx);
         // the pieces starting at t (new right halves, or the clips themselves at an edit point)
         let right: Vec<ClipId> =
             seq.all_tracks().flat_map(|tr| tr.items.iter()).filter(|i| i.start == t && (new.contains(&i.id) || clips.contains(&i.id))).map(|i| i.id).collect();
@@ -1016,11 +1092,20 @@ fn record_stop(s: &mut Session, p: &Value) -> Result<Value> {
     if !s.mcrec.active() {
         return Ok(json!({"recording": false, "cuts": 0}));
     }
-    let t = time_p(s, p, "").unwrap_or(s.playhead());
+    let t = time_p(s, p, "").or(s.mcrec.held).unwrap_or(s.playhead());
     let n = s.mcrec.cuts.len();
+    if bool_p(p, "hold").unwrap_or(false) {
+        s.mcrec.held = Some(t);
+        return Ok(json!({"recording": true, "held": t.0, "cuts": n}));
+    }
+    // a cut a held pass took in at its stop shows from that frame on
+    let end = match s.mcrec.held {
+        Some(_) => s.mcrec.cuts.iter().map(|c| c.time + s.sequence_rate().frame_duration()).fold(t, Tick::max),
+        None => t,
+    };
     let mut points = 0;
     if n > 0 {
-        points = apply_pass(s, t)?;
+        points = apply_pass(s, end)?;
     }
     let pass = s.mcrec.pass;
     s.mcrec = Recorder { pass, ..Default::default() };
