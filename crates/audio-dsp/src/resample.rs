@@ -20,6 +20,9 @@ pub struct StreamResampler {
     next_out: Option<i64>,
 }
 
+/// Maximum source frames fetched in a single resampler pull.
+pub const MAX_RESAMPLE_SOURCE_SPAN: usize = 384_000 * 10;
+
 impl StreamResampler {
     /// Rates of zero are treated as 1 Hz rather than dividing by zero.
     pub fn new(from: u32, to: u32) -> Self {
@@ -30,11 +33,12 @@ impl StreamResampler {
         (self.from, self.to)
     }
 
-    /// The source frame whose sample lands at (or just before) output frame `out`.
-    fn source_index(&self, out: i64) -> (i64, f32) {
+    /// The source frame whose sample lands at (or just before) output frame `out`, and the
+    /// remainder of the exact position in units of `1 / to` source frames.
+    fn source_index(&self, out: i64) -> (i64, i64) {
         let p = out as i128 * self.from as i128;
         let to = self.to as i128;
-        (p.div_euclid(to) as i64, (p.rem_euclid(to) as f64 / to as f64) as f32)
+        (p.div_euclid(to) as i64, p.rem_euclid(to) as i64)
     }
 
     /// Output frames `[out, out + n)`, planar. `pull(start, frames)` returns source frames
@@ -44,7 +48,25 @@ impl StreamResampler {
         if n == 0 {
             return vec![Vec::new(); self.held.len().max(1)];
         }
-        let (first, _) = self.source_index(out);
+        // A pull needs room for both interpolation samples. Split long blocks at audio
+        // rates (up to 384 kHz → 1 kHz), retaining the single-pull cap for extreme ratios.
+        let stride = self.from.div_ceil(self.to) as usize;
+        let chunk = (MAX_RESAMPLE_SOURCE_SPAN - 2) / stride;
+        if stride > 384 || n <= chunk {
+            return self.process_chunk(out, n, &mut pull);
+        }
+        let mut dst = self.process_chunk(out, chunk, &mut pull);
+        for offset in (chunk..n).step_by(chunk) {
+            let more = self.process_chunk(out.saturating_add(offset as i64), chunk.min(n - offset), &mut pull);
+            for (channel, samples) in dst.iter_mut().zip(more) {
+                channel.extend(samples);
+            }
+        }
+        dst
+    }
+
+    fn process_chunk(&mut self, out: i64, n: usize, pull: &mut impl FnMut(i64, usize) -> Vec<Vec<f32>>) -> Vec<Vec<f32>> {
+        let (first, first_rem) = self.source_index(out);
         let (last, _) = self.source_index(out.saturating_add(n as i64 - 1));
         // interpolation reads source frames first - 1 ..= last
         if self.next_out != Some(out) || self.held.is_empty() {
@@ -53,7 +75,7 @@ impl StreamResampler {
         }
         let held_end = self.held_start + self.held.first().map_or(0, Vec::len) as i64;
         if last + 1 > held_end {
-            let want = (last + 1 - held_end) as usize;
+            let want = ((last + 1 - held_end) as usize).min(MAX_RESAMPLE_SOURCE_SPAN);
             let got = pull(held_end, want);
             if self.held.is_empty() {
                 self.held = vec![Vec::new(); got.len().max(1)];
@@ -64,8 +86,11 @@ impl StreamResampler {
             }
         }
         let mut dst = vec![vec![0.0f32; n]; self.held.len()];
-        for (i, frame) in (out..).take(n).enumerate() {
-            let (s, frac) = self.source_index(frame);
+        let to = self.to as i64;
+        let (step, rem_step) = ((self.from / self.to) as i64, (self.from % self.to) as i64);
+        let (mut s, mut rem) = (first, first_rem);
+        for i in 0..n {
+            let frac = (rem as f64 / to as f64) as f32;
             // held starts at first - 1, so the earlier frame is always held
             let k = usize::try_from(s - self.held_start).unwrap_or(0);
             for (d, h) in dst.iter_mut().zip(&self.held) {
@@ -74,6 +99,12 @@ impl StreamResampler {
                 if let Some(x) = d.get_mut(i) {
                     *x = a + (b - a) * frac;
                 }
+            }
+            s = s.wrapping_add(step);
+            rem += rem_step;
+            if rem >= to {
+                rem -= to;
+                s = s.wrapping_add(1);
             }
         }
         // keep what the next block can still read: from its first frame - 1 on
@@ -130,6 +161,80 @@ mod tests {
         }
     }
 
+    /// `process` as it was with one i128 division per output sample.
+    fn reference_process(r: &mut StreamResampler, out: i64, n: usize, mut pull: impl FnMut(i64, usize) -> Vec<Vec<f32>>) -> Vec<Vec<f32>> {
+        let (from, to) = (r.from as i128, r.to as i128);
+        let index = |out: i64| {
+            let p = out as i128 * from;
+            (p.div_euclid(to) as i64, (p.rem_euclid(to) as f64 / to as f64) as f32)
+        };
+        if n == 0 {
+            return vec![Vec::new(); r.held.len().max(1)];
+        }
+        let (first, _) = index(out);
+        let (last, _) = index(out.saturating_add(n as i64 - 1));
+        if r.next_out != Some(out) || r.held.is_empty() {
+            r.held_start = first - 1;
+            r.held.clear();
+        }
+        let held_end = r.held_start + r.held.first().map_or(0, Vec::len) as i64;
+        if last + 1 > held_end {
+            let want = ((last + 1 - held_end) as usize).min(MAX_RESAMPLE_SOURCE_SPAN);
+            let got = pull(held_end, want);
+            if r.held.is_empty() {
+                r.held = vec![Vec::new(); got.len().max(1)];
+            }
+            for (c, h) in r.held.iter_mut().enumerate() {
+                let src = got.get(c).map(Vec::as_slice).unwrap_or_default();
+                h.extend((0..want).map(|i| src.get(i).copied().unwrap_or(0.0)));
+            }
+        }
+        let mut dst = vec![vec![0.0f32; n]; r.held.len()];
+        for (i, frame) in (out..).take(n).enumerate() {
+            let (s, frac) = index(frame);
+            let k = usize::try_from(s - r.held_start).unwrap_or(0);
+            for (d, h) in dst.iter_mut().zip(&r.held) {
+                let a = k.checked_sub(1).and_then(|j| h.get(j)).copied().unwrap_or(0.0);
+                let b = h.get(k).copied().unwrap_or(0.0);
+                if let Some(x) = d.get_mut(i) {
+                    *x = a + (b - a) * frac;
+                }
+            }
+        }
+        let (next_first, _) = index(out.saturating_add(n as i64));
+        let drop = (next_first - 1 - r.held_start).clamp(0, r.held.first().map_or(0, Vec::len) as i64) as usize;
+        for h in &mut r.held {
+            h.drain(..drop);
+        }
+        r.held_start += drop as i64;
+        r.next_out = Some(out.saturating_add(n as i64));
+        dst
+    }
+
+    #[test]
+    fn stepped_source_positions_are_bit_identical_to_per_sample_division() {
+        let bits = |b: &[Vec<f32>]| b.iter().map(|c| c.iter().map(|v| v.to_bits()).collect::<Vec<_>>()).collect::<Vec<_>>();
+        for (from, to) in
+            [(48_000, 44_100), (44_100, 48_000), (96_000, 48_000), (48_000, 48_000), (48_000, 96_000), (44_100, 22_050), (7, 384_000), (176_400, 1_001)]
+        {
+            let (mut new, mut old) = (StreamResampler::new(from, to), StreamResampler::new(from, to));
+            let mut k = 0;
+            for start in [0i64, -5_000, 1_000_000_007, -3, i64::MAX / 2_000_000] {
+                let mut pos = start;
+                for _ in 0..12 {
+                    let n = [1, 7, 333, 512, 64][k % 5];
+                    k += 1;
+                    let (mut pa, mut pb) = (Vec::new(), Vec::new());
+                    let a = new.process(pos, n, sine(440.0, from, &mut pa));
+                    let b = reference_process(&mut old, pos, n, sine(440.0, from, &mut pb));
+                    assert_eq!(bits(&a), bits(&b), "{from}→{to} at {pos} + {n}");
+                    assert_eq!(pa, pb);
+                    pos += n as i64;
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_tone_converts_to_the_same_tone() {
         // 1 kHz at 48 kHz played on a 44.1 kHz device: within linear interpolation's error of the
@@ -141,6 +246,23 @@ mod tests {
             let want = (2.0 * std::f64::consts::PI * 1000.0 * t).sin() as f32;
             assert!((x - want).abs() < 3e-3, "frame {o}: {x} vs {want}");
         }
+    }
+
+    #[test]
+    fn a_long_block_keeps_its_tail_and_bounds_each_source_pull() {
+        let mut r = StreamResampler::new(384_000, 8_000);
+        let mut next = -1;
+        let mut pull = |start, frames| {
+            assert_eq!(start, next);
+            assert!(frames <= MAX_RESAMPLE_SOURCE_SPAN);
+            next += frames as i64;
+            vec![vec![1.0; frames]]
+        };
+        let n = MAX_RESAMPLE_SOURCE_SPAN / 48 + 2;
+        let block = r.process(0, n, &mut pull);
+        assert_eq!(block[0].len(), n);
+        assert!(block[0].iter().all(|&x| x == 1.0));
+        assert_eq!(r.process(n as i64, 1, pull)[0], [1.0]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "filmz-interchange"
-description = "FilmZ interchange: CMX 3600 EDL, Final Cut Pro 7 XML (xmeml), FCPXML and OpenTimelineIO import/export"
+description = "FilmZ interchange: CMX 3600 EDL, Final Cut Pro 7 XML (xmeml), FCPXML and OpenTimelineIO import/export, Premiere Pro project import"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,16 +10,19 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+craft-timeline = { workspace = true, features = ["xml", "otio"] }
+craft-prproj = { workspace = true }
 filmz-time = { workspace = true }
 filmz-geom = { workspace = true }
 filmz-color = { workspace = true }
 filmz-media = { workspace = true }
 filmz-project = { workspace = true }
 filmz-cfb = { workspace = true }
+craft-audio = { workspace = true, features = ["pcm-encode"] }
+craft-aaf = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 roxmltree = { workspace = true }
-
 [dev-dependencies]
 proptest = { workspace = true }
